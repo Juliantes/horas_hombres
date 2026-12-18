@@ -13,8 +13,8 @@ DATA_DIR = Path(os.environ.get("HH_DATA_DIR", Path(__file__).resolve().parent))
 DB = str(DATA_DIR / "horas_hombre.db")
 XLS_MAESTRO = str(DATA_DIR / "confirmaciones.xlsx")
 MESES = [f"{m:02d}" for m in range(1, 13)]
-COLS = ["id","orden","operacion","ubicacion","puesto","dur_real","trbjo_real",
-        "horas_intervalo","inicio","fin","clase_act","fe_contab","archivo","cargado","row_hash"]
+COLS = ["id", "notific", "orden", "operacion", "ubicacion", "puesto", "dur_real", "trbjo_real",
+        "horas_intervalo", "inicio", "fin", "clase_act", "fe_contab", "archivo", "cargado", "row_hash"]
 CRITERIOS = {"fin":"Mes de fin real","inicio":"Mes de inicio real",
              "contab":"Mes de Fe.contab.","prorrateo":"Prorrateo por días"}
 GRUPO_SIN = "(sin grupo)"
@@ -41,16 +41,66 @@ def _migrar_disponibilidad(c: sqlite3.Connection) -> None:
     c.execute("DROP TABLE disponibilidad")
     c.execute("ALTER TABLE disponibilidad_new RENAME TO disponibilidad")
 
+
+def _ts_identity(v) -> str:
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return ""
+    if isinstance(v, pd.Timestamp):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    s = str(v).strip()
+    if not s or s.lower() == "nan":
+        return ""
+    dt = pd.to_datetime(s, errors="coerce")
+    if pd.notna(dt):
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return s
+
+
+def clave_confirmacion(notific: str, orden, inicio, fin) -> str:
+    parts = [
+        str(notific or "").strip(),
+        str(orden or "").strip(),
+        _ts_identity(inicio),
+        _ts_identity(fin),
+    ]
+    return hashlib.md5("|".join(parts).encode()).hexdigest()
+
+
+def _migrar_confirmaciones(c: sqlite3.Connection) -> None:
+    info = c.execute("PRAGMA table_info(confirmaciones)").fetchall()
+    if not info:
+        return
+    cols = {row[1] for row in info}
+    if "notific" in cols:
+        return
+    old_cols = [row[1] for row in info]
+    c.execute("""CREATE TABLE confirmaciones_new(
+        id TEXT PRIMARY KEY, notific TEXT, orden TEXT, operacion TEXT, ubicacion TEXT, puesto TEXT,
+        dur_real REAL, trbjo_real REAL, horas_intervalo REAL, inicio TEXT, fin TEXT,
+        clase_act TEXT, fe_contab TEXT, archivo TEXT, cargado TEXT, row_hash TEXT)""")
+    sql = f"INSERT INTO confirmaciones_new ({','.join(COLS)}) VALUES ({','.join('?' * len(COLS))})"
+    rows = c.execute(f"SELECT {','.join(old_cols)} FROM confirmaciones").fetchall()
+    for row in rows:
+        d = dict(zip(old_cols, row))
+        notific = str(d["id"]) if d.get("id") is not None else ""
+        new_id = clave_confirmacion(notific, d.get("orden"), d.get("inicio"), d.get("fin"))
+        vals = {"id": new_id, "notific": notific, **{k: d.get(k) for k in COLS if k not in ("id", "notific")}}
+        c.execute(sql, [vals[k] for k in COLS])
+    c.execute("DROP TABLE confirmaciones")
+    c.execute("ALTER TABLE confirmaciones_new RENAME TO confirmaciones")
+
+
 @st.cache_resource
 def conectar():
     c = sqlite3.connect(DB, check_same_thread=False)
     c.execute("""CREATE TABLE IF NOT EXISTS confirmaciones(
-        id TEXT PRIMARY KEY, orden TEXT, operacion TEXT, ubicacion TEXT, puesto TEXT,
+        id TEXT PRIMARY KEY, notific TEXT, orden TEXT, operacion TEXT, ubicacion TEXT, puesto TEXT,
         dur_real REAL, trbjo_real REAL, horas_intervalo REAL, inicio TEXT, fin TEXT,
-        clase_act TEXT, archivo TEXT, cargado TEXT, row_hash TEXT)""")
+        clase_act TEXT, fe_contab TEXT, archivo TEXT, cargado TEXT, row_hash TEXT)""")
     for ddl in ("ALTER TABLE confirmaciones ADD COLUMN fe_contab TEXT",):
         try: c.execute(ddl)
         except sqlite3.OperationalError: pass
+    _migrar_confirmaciones(c)
     c.execute("""CREATE TABLE IF NOT EXISTS disponibilidad(
         periodo TEXT NOT NULL, grupo TEXT NOT NULL DEFAULT '',
         horas REAL, objetivo REAL, nota TEXT, actualizado TEXT,
@@ -162,30 +212,64 @@ def leer_disponibilidad_archivo(raw: bytes, nombre: str) -> pd.DataFrame:
     return out[["periodo", "grupo", "horas", "objetivo", "nota"]]
 
 # ---------------------------------------------------------------- persistencia
-def guardar(df: pd.DataFrame):
-    c = conectar(); n = a = i = 0
+def _notific_desde_import(r) -> str:
+    raw = r.get("id")
+    if raw is None or (isinstance(raw, float) and np.isnan(raw)):
+        return ""
+    s = str(raw).strip()
+    return "" if not s or s.lower() == "nan" else s
+
+
+def _campo_sql(v):
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    if isinstance(v, (pd.Timestamp, datetime)):
+        return str(v)
+    return v
+
+
+def guardar(df: pd.DataFrame) -> tuple[int, int]:
+    c = conectar()
+    n = i = 0
     ahora = datetime.now().isoformat(timespec="seconds")
-    sql = (f"INSERT INTO confirmaciones ({','.join(COLS)}) VALUES ({','.join('?'*len(COLS))}) "
-           f"ON CONFLICT(id) DO UPDATE SET " +
-           ",".join(f"{k}=excluded.{k}" for k in COLS if k != "id"))
+    sql = (
+        f"INSERT INTO confirmaciones ({','.join(COLS)}) VALUES ({','.join('?' * len(COLS))}) "
+        "ON CONFLICT(id) DO NOTHING"
+    )
     for _, r in df.iterrows():
-        base = {k: r.get(k) for k in COLS if k not in ("cargado","row_hash","archivo")}
-        base["inicio"] = str(r["inicio"]) if r.get("inicio") else None
-        base["fin"] = str(r["fin"]) if r.get("fin") else None
-        rh = hashlib.md5("|".join(str(base[k]) for k in COLS
-                                  if k not in ("id","cargado","row_hash","archivo")).encode()).hexdigest()
-        vals = {**base, "id": str(r["id"]) if r.get("id") else "H"+rh,
-                "archivo": r.get("archivo"), "cargado": ahora, "row_hash": rh}
-        prev = c.execute("SELECT row_hash FROM confirmaciones WHERE id=?", (vals["id"],)).fetchone()
-        if prev is None: n += 1
-        elif prev[0] != rh: a += 1
-        else: i += 1
-        if prev is None or prev[0] != rh:
-            c.execute(sql, [vals[k] for k in COLS])
-    c.commit(); return n, a, i
+        notific = _notific_desde_import(r)
+        inicio_s = str(r["inicio"]) if r.get("inicio") and pd.notna(r.get("inicio")) else None
+        fin_s = str(r["fin"]) if r.get("fin") and pd.notna(r.get("fin")) else None
+        cid = clave_confirmacion(notific, r.get("orden"), inicio_s, fin_s)
+        if c.execute("SELECT 1 FROM confirmaciones WHERE id=?", (cid,)).fetchone():
+            i += 1
+            continue
+        base = {
+            k: _campo_sql(r.get(k))
+            for k in COLS
+            if k not in ("cargado", "row_hash", "archivo", "id", "notific")
+        }
+        base["inicio"] = inicio_s
+        base["fin"] = fin_s
+        base["notific"] = notific
+        rh = hashlib.md5(
+            "|".join(str(base[k]) for k in COLS if k not in ("id", "notific", "cargado", "row_hash", "archivo")).encode()
+        ).hexdigest()
+        vals = {
+            **base,
+            "id": cid,
+            "notific": notific,
+            "archivo": r.get("archivo"),
+            "cargado": ahora,
+            "row_hash": rh,
+        }
+        c.execute(sql, [vals[k] for k in COLS])
+        n += 1
+    c.commit()
+    return n, i
 
 _COLS_CONF_EXPORT = (
-    ("id", "Nº confirmación"),
+    ("notific", "Nº confirmación"),
     ("orden", "Orden"),
     ("operacion", "Operación"),
     ("ubicacion", "Ubicación técnica"),
@@ -206,7 +290,7 @@ def _confirmaciones_para_export() -> pd.DataFrame:
     keys = [k for k, _ in _COLS_CONF_EXPORT]
     df = leer_sql(
         f"SELECT {','.join(keys)} FROM confirmaciones "
-        "ORDER BY fin, orden, operacion, id"
+        "ORDER BY fin, orden, operacion, notific"
     )
     for c in ("inicio", "fin", "fe_contab", "cargado"):
         df[c] = pd.to_datetime(df[c], errors="coerce")
@@ -612,8 +696,8 @@ pagina = st.sidebar.radio("Pantalla", ["1 · Importar", "2 · Horas disponibles"
 if pagina.startswith("1"):
     st.header("Importar archivos de SAP")
     st.caption(
-        "Podés subir el mismo archivo varias veces o archivos viejos: se deduplica por "
-        "Nº de confirmación (Notific. en lista dinámica, ClOrd en exports viejos)."
+        "Podés subir el mismo archivo varias veces: se descartan filas ya cargadas. "
+        "La clave es Nº de notificación + orden + horario real (inicio y fin)."
     )
     ups = st.file_uploader("Archivos .xls / .xlsx / .csv / .txt", accept_multiple_files=True)
     parsed: list[tuple[str, ImportResult]] = []
@@ -638,9 +722,8 @@ if pagina.startswith("1"):
                 st.dataframe(res.df.head(30), use_container_width=True)
         if parsed and st.button("Confirmar carga", type="primary"):
             for nombre, res in parsed:
-                n, a, i = guardar(res.df)
-                st.success(f"**{nombre}** — {len(res.df)} filas · {n} nuevas · {a} actualizadas · "
-                           f"{i} ya existían")
+                n, ya = guardar(res.df)
+                st.success(f"**{nombre}** — {len(res.df)} filas · {n} nuevas · {ya} ya estaban")
             maestro = exportar_maestro()
             n_bd = int(leer_sql("SELECT COUNT(*) c FROM confirmaciones")["c"][0])
             st.info(f"Excel maestro actualizado: **{maestro.name}** ({n_bd} confirmaciones, "
@@ -783,11 +866,11 @@ elif pagina.startswith("5"):
     st.subheader("Dotación implícita (Trbjo real ÷ horas de la ventana)")
     st.caption("Menos de 0,1 o más de 25 personas por operación: revisar. La columna "
                "'trbjo/10' muestra la hipótesis de decimal perdido — no se aplica sola.")
-    st.dataframe(raras[["id","orden","operacion","trbjo_real","horas_intervalo","dotacion",
+    st.dataframe(raras[["notific","orden","operacion","trbjo_real","horas_intervalo","dotacion",
                         "trbjo/10","inicio","fin"]], use_container_width=True)
     st.subheader("Tareas que cruzan mes")
     if not multi.empty:
-        st.dataframe(multi[["id","orden","trbjo_real","inicio","fin","dias_span"]]
+        st.dataframe(multi[["notific","orden","trbjo_real","inicio","fin","dias_span"]]
                      .assign(cruza_mes=multi["cruza_mes"]), use_container_width=True)
 
 else:

@@ -47,8 +47,8 @@ def test_maestro_sin_duplicados_y_grafico(isolated_db):
     wb = load_workbook(path)
     assert wb.sheetnames == ["Confirmaciones", "Resumen"]
     conf = pd.read_excel(path, sheet_name="Confirmaciones")
-    assert len(conf) == 2
-    assert conf["Nº confirmación"].duplicated().sum() == 0
+    assert len(conf) == 3
+    assert conf["Nº confirmación"].duplicated().sum() == 1
     assert "row_hash" not in conf.columns
 
     ws = wb["Resumen"]
@@ -91,6 +91,46 @@ def test_agrupar_cumplimiento_distinto_por_grupo(isolated_db):
     assert elec["trabajadas"] == 50.0
     assert civi["cumplimiento"] == 100.0
     assert elec["cumplimiento"] == 100.0
+
+
+def test_mismo_numero_distinta_orden_y_reimport(isolated_db):
+    res = extraer_tabla(LISTA_FIXTURE.encode("utf-8"), "horas.xls")
+    n1, ya1 = hh.guardar(res.df)
+    assert n1 == 3
+    assert ya1 == 0
+    n2, ya2 = hh.guardar(res.df)
+    assert n2 == 0
+    assert ya2 == 3
+    rows = hh.leer_sql("SELECT notific, orden FROM confirmaciones ORDER BY orden, inicio")
+    assert len(rows) == 3
+    assert rows[rows["notific"] == "90000001"].shape[0] == 2
+    assert rows.iloc[0]["orden"] != rows.iloc[1]["orden"] or rows.iloc[0]["notific"] != rows.iloc[1]["notific"]
+
+
+def test_misma_clave_no_actualiza_horas(isolated_db):
+    base = {
+        "id": "999",
+        "orden": "700009999999",
+        "operacion": "10",
+        "ubicacion": None,
+        "puesto": "GSS-CIVI",
+        "dur_real": 8.0,
+        "trbjo_real": 16.0,
+        "horas_intervalo": 8.0,
+        "inicio": pd.Timestamp("2026-01-01 08:00:00"),
+        "fin": pd.Timestamp("2026-01-01 16:00:00"),
+        "clase_act": "X",
+        "fe_contab": pd.Timestamp("2026-01-01"),
+        "archivo": "t.xls",
+    }
+    hh.guardar(pd.DataFrame([base]))
+    base["trbjo_real"] = 99.0
+    base["dur_real"] = 99.0
+    n, ya = hh.guardar(pd.DataFrame([base]))
+    assert n == 0
+    assert ya == 1
+    row = hh.leer_sql("SELECT trbjo_real FROM confirmaciones WHERE notific='999'").iloc[0]
+    assert row["trbjo_real"] == 16.0
 
 
 def test_maestro_dos_grupos_dos_graficos(isolated_db):
